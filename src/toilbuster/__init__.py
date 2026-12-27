@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from toilbuster!")
+"""Toilbuster: find cloud waste, report it, and never change anything."""

@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Start with the least access. The deploy job asks for more.
+permissions:
+  contents: read
+
+env:
+  CDK_DISABLE_CLI_TELEMETRY: "true"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to a commit, because a tag can be moved to different code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install
+        run: |
+          uv sync --locked --all-groups
+          npm ci --prefix infra
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Test
+        run: uv run pytest --cov
+      - name: Build the AWS templates and run security checks
+        working-directory: infra
+        run: npx cdk synth Toilbuster --quiet
+
+  deploy:
+    needs: check
+    # Set the repository variable DEPLOY_ENABLED to true once AWS is ready.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # lets GitHub prove its identity to AWS
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+      AI_SUMMARY: ${{ vars.AI_SUMMARY || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Stop if the alert email is missing
+        run: |
+          if [ -z "$ALERT_EMAIL" ]; then
+            echo "::error::Set the ALERT_EMAIL secret. Deploying without it removes the email subscription."
+            exit 1
+          fi
+      - name: Install
+        run: |
+          uv sync --locked --group infra --no-dev
+          npm ci --prefix infra
+
+      - name: Log in to AWS without stored keys
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - name: Show what will change
+        working-directory: infra
+        run: npx cdk diff Toilbuster -c alert_email="$ALERT_EMAIL" -c ai_summary="$AI_SUMMARY"
+      - name: Deploy
+        working-directory: infra
+        run: >-
+          npx cdk deploy Toilbuster --require-approval never
+          -c alert_email="$ALERT_EMAIL" -c ai_summary="$AI_SUMMARY"
+
+      - name: Check that the scanner really works
+        run: |
+          aws lambda invoke --function-name toilbuster-scanner \
+            --cli-binary-format raw-in-base64-out --payload '{"dry_run": true}' \
+            --query FunctionError --output text response.json | tee error.txt
+          cat response.json
+          grep -qx None error.txt
